@@ -1,0 +1,108 @@
+Jai Babe Di
+Jai Guru Maa Ji
+
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+
+```{r}
+library(readxl)
+library(edgeR)
+```
+
+
+```{r}
+file <- read_excel("~/Anjali_data/CNV_data/Step_15/Input_files/COTC021, 026 and 030 Demographics and NAS 11-26-24.xlsx", sheet = "COTC021 22")
+
+sample_list <- c("1908","2307","0701","1803","2318","1005","1007","2006")
+
+
+```
+
+```{r}
+Xdata1 <-read.delim('~/Anjali_data/mRNA_seq/Step1/input_file/CS028195: RNAseq COTC021, COTC022 Primary and Necropsy 55 samples: 10-23-2020/RawCountFile_rsemgenes.txt',header=TRUE)#RNA Count Data 
+colnames(Xdata1)<- gsub("X","",colnames(Xdata1))
+
+Xdata2 <-read.delim('~/Anjali_data/mRNA_seq/Step1/input_file/CS029382: RNAseq: COTC021, COTC022 Primary and Necropsy 143 samples: 05-11-2021/RawCountFile_rsemgenes.txt',header=TRUE)#RNA Count Data 
+colnames(Xdata2)<- gsub("X","",colnames(Xdata2))
+
+```
+
+
+```{r}
+# sample name edit
+colnames(Xdata1)<- gsub("_tumor|__Tumor","_prim_OS",colnames(Xdata1))
+colnames(Xdata1)<- gsub("^[0-9]_","",colnames(Xdata1))
+colnames(Xdata1)<- gsub("^[0-9][0-9]_","",colnames(Xdata1))
+colnames(Xdata1)<- gsub("_RNAla_Ter_","",colnames(Xdata1))
+colnames(Xdata1)<- gsub("Me_T__","MET_",colnames(Xdata1))
+colnames(Xdata1)<- toupper(colnames(Xdata1))
+gsub("_[0-9]","",Xdata1$GENE_ID) -> Xdata1$GENE_ID
+Xdata1 <- Xdata1[grep("MET", colnames(Xdata1), invert =TRUE)]
+#Xdata1 <- Xdata1[grep(paste0(c(sample_list,"GENE_ID"), collapse = "|"), colnames(Xdata1))]
+
+
+
+colnames(Xdata2)<- gsub("_tumor|__Tumor|_Tumor","_prim_OS",colnames(Xdata2))
+colnames(Xdata2)<- gsub("^[0-9]_","",colnames(Xdata2))
+colnames(Xdata2)<- gsub("^[0-9][0-9]_","",colnames(Xdata2))
+colnames(Xdata2)<- gsub("^[0-9][0-9][0-9]_","",colnames(Xdata2))
+colnames(Xdata2)<- toupper(colnames(Xdata2))
+gsub("_[0-9]","",Xdata2$GENE_ID) -> Xdata2$GENE_ID
+Xdata2 <- Xdata2[grep("MET", colnames(Xdata2), invert =TRUE)]
+#Xdata2 <- Xdata2[grep(paste0(c(sample_list,"GENE_ID"), collapse = "|"), colnames(Xdata2))]
+
+```
+
+
+```{r}
+#merge all data frames together
+merge_data <- merge(Xdata1, Xdata2, by = c("GENE_ID", "GENE_ID"), all.x = T)
+
+# removed duplicated genes
+duplicated_genes <- unique(merge_data$GENE_ID[duplicated(merge_data$GENE_ID)])
+merge_data <- merge_data[!merge_data$GENE_ID %in% duplicated_genes,]
+merge_data[is.na(merge_data)] <- 0
+```
+
+
+```{r}
+#metadata file
+
+yes_TLS <- data.frame("Sample_ID"= colnames(merge_data)[grep(paste0(sample_list, collapse = "|"), colnames(merge_data))],"Group"='Yes-TLS')
+
+no_TLS <- data.frame("Sample_ID"= colnames(merge_data)[grep(paste0(c(sample_list,"GENE_ID"), collapse = "|"), colnames(merge_data), invert = T)],"Group"='No-TLS')
+
+df_meta_data1 <- rbind(yes_TLS, no_TLS)
+
+# order the meta data as per matrix
+df_meta_data1 <- df_meta_data1[match(colnames(merge_data)[-1],df_meta_data1$Sample_ID),]
+
+
+```
+
+
+
+```{r}
+
+
+groups = factor(df_meta_data1$Group, levels = c("No-TLS","Yes-TLS"))
+genes <- merge_data$GENE_ID
+names(genes) <- genes
+merge_data$GENE_ID <- NULL
+
+counts.DGEList <- DGEList(counts = merge_data, genes = genes, group = as.factor(groups))
+counts.keep <- filterByExpr(y = counts.DGEList)
+counts.DGEList <- counts.DGEList[counts.keep, , keep.lib.sizes = FALSE]
+counts.DGEList <- calcNormFactors(counts.DGEList)
+counts.DGEList <- estimateDisp(counts.DGEList,design = model.matrix(~groups))
+counts.DGEList <- exactTest(counts.DGEList, pair = c("No-TLS","Yes-TLS"))
+
+DEGlist <- cbind(counts.DGEList$genes, counts.DGEList$table)
+
+write.csv(DEGlist, file="~/Anjali_data/GEOMX_TLS/output_file/DEG_data/DE/DEG_lists/RNAseq_Yes_vs_NOTLS_DEGs.csv")
+
+```
+

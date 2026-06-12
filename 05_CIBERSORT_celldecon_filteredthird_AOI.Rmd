@@ -1,0 +1,92 @@
+Jai Babe Di
+Jai Guru Maa Ji
+
+---
+title: "R Notebook"
+output: html_notebook
+---
+```{r}
+library(ComplexHeatmap)
+```
+
+
+```{r}
+normalized.object <- readRDS("/home/garga7/Anjali_data/GEOMX_TLS/output_file/Tcell_q3.normalization.object_thirdround.RDS")
+
+anno <- data.frame("AOI" =substr(normalized.object@phenoData@data$AOI,19,23), "Type" = normalized.object@phenoData@data$Comparison)
+```
+
+
+#CIBERSORT
+```{r}
+
+
+source("~/Anjali_data/GEOMX_TLS/input_file/CIBERSORT.R")
+sig_matrix <- "~/Anjali_data/GEOMX_TLS/input_file/LM22.txt"
+
+input <- "~/Anjali_data/GEOMX_TLS/output_file/TCells_TLS_LymphNode_thirdround.txt"
+#input <- "~/Anjali_data/GEOMX_TLS/output_file/BCells_TLS_LymphNode_thirdround.txt"
+  
+#Run CIBERSORT abs
+#The number of permutation
+cibersort_perm = 100
+#Quantile normalization of input mixture, default = FALSE for RNA-Seq data
+cibersort_qn = FALSE
+#whether to apply absolute mode in cibersort
+cibersort_abs = TRUE
+#sig.score = for each mixture sample, define S as the median expression,level of all genes in the signature matrix divided by the median expression level of all genes in the mixture. Multiple cell subset fractions by S.
+cibersort_abs_method = "sig.score"
+
+res_ciber <- CIBERSORT(sig_matrix, input, perm = cibersort_perm, QN = cibersort_qn, absolute = cibersort_abs,
+                       abs_method = cibersort_abs_method)
+
+#write.csv(res_ciber,"~/Anjali_data/GEOMX_TLS/output_file/DEG_data/DE/cell_deconvulation/BCells_TLS_LymphNode_CIBERSORT.csv")
+write.csv(res_ciber,"~/Anjali_data/GEOMX_TLS/output_file/DEG_data/DE/cell_deconvulation/TCells_TLS_LymphNode_CIBERSORT.csv")
+
+
+```
+
+```{r}
+res_ciber_ed <- as.data.frame(res_ciber)
+
+res_ciber_ed <- res_ciber_ed[-c(23:26)]
+
+rownames(res_ciber_ed) <- substr(rownames(res_ciber_ed),19,23)
+
+pdf("/home/garga7/Anjali_data/GEOMX_TLS/output_file/DEG_data/DE/cell_deconvulation/TCells_TLS_LymphNode_CIBERSORT_plot1.pdf")
+TIL_barplot(t(res_ciber_ed), draw_legend = TRUE, cex.names =0.6)
+dev.off()
+
+
+#scale the plot
+df <-  scale(res_ciber_ed)
+df[df>2] <- 2
+df[df < -2] <- -2
+#hist(df)
+
+
+p2 <- Heatmap(
+  t(df),
+  name = "Expression",
+#  bottom_annotation = ha,
+  #left_annotation = ha,
+  show_row_names = T,
+  show_column_names = T,
+  #col = heatmap_colors,
+  cluster_rows = F,
+  cluster_columns = T,
+  show_column_dend = F,
+  show_row_dend = F,
+  #show_parent_dend_line = FALSE,
+  row_title_gp = gpar(fontsize = 12,fontface = "bold"),
+  column_title_gp = gpar(fontsize = 12,  fontface = "bold"),
+  column_names_gp = gpar(fontsize = 8,fontface = "bold", angle = 90, vjust = 1, hjust = 1),
+  row_names_gp = gpar(fontsize = 12, fontface = "bold"),
+  column_split = anno$Type,
+  row_title = "", column_title = "CIBERSORT"
+)
+
+pdf("/home/garga7/Anjali_data/GEOMX_TLS/output_file/DEG_data/DE/cell_deconvulation/TCells_TLS_LymphNode_CIBERSORT_plot2.pdf", height = 6, width = 12)
+p2
+```
+

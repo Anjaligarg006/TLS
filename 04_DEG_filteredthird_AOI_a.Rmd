@@ -1,0 +1,123 @@
+Jai Babe Di
+Jai Guru Maa Ji
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+```{r}
+library(GeomxTools)
+library(dplyr)
+library(limma)
+library(edgeR)
+library(ggplot2)
+library(ggrepel)
+library(stringr)
+library(PCAtools)
+library(readxl)
+library(gridExtra)
+library(grid)
+library(DSPWorkflow)
+#library(VennDiagram)
+library(gt)
+
+results.folder <- "/home/garga7/Anjali_data/GEOMX_TLS/output_file/"
+run.folder <- "DEG_data/"
+data.folder <- "/home/garga7/Anjali_data/GEOMX_TLS/input_file/OneDrive_1_1-30-2025/DSP/"
+DSP.analysis.folder <- "/home/garga7/Anjali_data/GEOMX_TLS/Notebooks/"
+  
+# Source the helper functions
+source(paste0(DSP.analysis.folder, "DSP_functions.R"))
+source(paste0(DSP.analysis.folder, "differential_expression_analysis.R"))
+
+DE.results.folder <- results.folder
+DE.results.files <- DE.results.folder
+```
+
+```{r}
+
+normalized.object <- readRDS(file = paste0(results.folder,
+                                       "Tcell_q3.normalization.object_thirdround.RDS"))
+# remove negative control probe 
+normalized.object <- normalized.object[!fData(normalized.object)[["CodeClass"]] %in%  "Negative",]
+```
+
+
+
+```{r}
+# make function
+  
+subset.field = "segment"
+subset.field.group = "TCells" 
+contrast.field = "Comparison" 
+contrast.groups = c("TLS", "LymphNode")
+
+  # Define the name of the contrast
+  contrast.name <- paste0(subset.field.group, 
+                          "_", 
+                          contrast.groups[[1]], 
+                          "_", 
+                          contrast.groups[[2]])
+      
+            results.list <- diffExpr(object = normalized.object, 
+                          analysis.type = "Within Groups", 
+                          region.col = contrast.field, 
+                          regions = contrast.groups, 
+                          group.col = subset.field, 
+                          groups = subset.field.group, 
+                          n.cores = parallel::detectCores())
+            
+    # Create the results df
+    results.df <- results.list$results
+    
+    # Adjust column names
+    logfc.column <- colnames(results.df[grepl("logFC",colnames(results.df))])
+    results.df$logfc <- results.df[[logfc.column]]
+  
+    pval.column <- colnames(results.df[grepl("_pval",colnames(results.df))])
+    results.df$pval <- results.df[[pval.column]]
+  
+    adj.pval.column <- colnames(results.df[grepl("adjpval",colnames(results.df))])
+    results.df$padj <- results.df[[adj.pval.column]]
+  
+    results.df$gene <- results.df$Gene
+  
+    # Keep only the necessary columns
+    results.df <- results.df %>% select(c("gene", 
+                                        "logfc", 
+                                        "pval", 
+                                        "padj"))
+write.csv(results.df,file = paste0(results.folder, run.folder,"DE/DEG_lists/",contrast.name, "_deg.csv"), row.names = FALSE)
+
+  # Make the volcano plot
+  volcano.output <- make_volcano(lmm.results = results.df, 
+                                 title = contrast.name, 
+                                 legend.title = paste0("Expression in ", contrast.groups[1]), 
+                                 x.axis.title = "logFC", 
+                                 fc.limit = 1, 
+                                 pos.label.limit = 1, 
+                                 neg.label.limit = -1)
+  
+  # Export the volcano
+    ggsave(volcano.output$volcano.plot,filename = paste0(results.folder, 
+                             run.folder, 
+                             "/DE/volcano/",
+                             contrast.name, 
+                             "_volcano_plot.pdf"), 
+                              width = 8, 
+                              height = 7)
+```
+
+
+```{r}
+input1 <-  as.matrix(normalized.object@assayData$q_norm)
+input1 <-as.data.frame(input1)
+input1$Gene <- rownames(input1)
+rownames(input1) <- NULL
+
+input1 <- input1 %>% relocate(Gene)
+
+write.table(input1,paste0("~/Anjali_data/GEOMX_TLS/output_file/", contrast.name,"_thirdround.txt"),sep = "\t", quote = F, row.names = F)
+
+```
+

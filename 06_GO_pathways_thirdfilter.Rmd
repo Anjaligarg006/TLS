@@ -1,0 +1,96 @@
+Jai Babe DI
+Jai Guru Maa JI
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+```{r, warning=FALSE, message=FALSE}
+
+library(ComplexHeatmap)
+library(DESeq2)
+library(dplyr)
+library(ggplot2)
+library(circlize)
+library(readxl)
+library(reshape2)
+library(msigdbr)
+library(fgsea)
+library(GSEABase)
+library(enrichplot)
+library(data.table)
+library(edgeR)
+set.seed(1234)
+library("org.Cf.eg.db")
+library(AnnotationDbi)
+library(lattice)
+library(forcats)
+```
+
+
+```{r}
+
+comparision = c("BCells_TLS_LymphNode_deg","TCells_TLS_LymphNode_deg","Macrophages_Extratumoral_Intratumoral_deg","TCells_Extratumoral_Intratumoral_deg","Macrophages_Tumor Center_Tumor Margin_deg")
+
+x=3
+OS_genes <- read.csv(paste0("~/Anjali_data/GEOMX_TLS/output_file/DEG_data/DE/DEG_lists/",comparision[x],".csv"),sep = ",") # if we select p<0.05 only two pathways came out
+
+msigdbr_df <- msigdbr(species = "dog", category = "C5")
+
+msigdbr_df <- msigdbr_df[msigdbr_df$gs_subcat == "GO:BP",]
+
+# select only DEGs 
+msigdbr_df <- msigdbr_df[msigdbr_df$gene_symbol %in% OS_genes$gene,]
+msigdbr_list = split(x = msigdbr_df$gene_symbol, f = msigdbr_df$gs_name)
+
+names(msigdbr_list) <- gsub("GOBP_","GO:",names(msigdbr_list))
+
+# some genes have same logfc val -Consider using the ties.method parameter
+
+ranks1 <- OS_genes$logfc
+names(ranks1) <- OS_genes$gene
+ranks1 <- sort(ranks1, decreasing = T)
+
+#https://github.com/alserglab/fgsea/issues/151
+fgseaRes <- fgseaMultilevel(pathways = msigdbr_list, 
+                  stats    = ranks1+rnorm(length(ranks1), sd=0.001),
+                 #  stats    = ranks1,
+                  minSize  = 15,
+                  maxSize  = 500)
+
+topPathwaysUp <- fgseaRes[ES > 0][head(order(pval), n=10), pathway] # pathways up in low DFI 
+topPathwaysDown <- fgseaRes[ES < 0][head(order(pval), n=10), pathway] # pathways down in low DFI 
+topPathways <- c(topPathwaysUp, rev(topPathwaysDown))
+
+# this id very long name for plot in case of Macrophages_Extratumoral_Intratumoral_deg "GO:ADAPTIVE_IMMUNE_RESPONSE_BASED_ON_SOMATIC_RECOMBINATION_OF_IMMUNE_RECEPTORS_BUILT_FROM_IMMUNOGLOBULIN_SUPERFAMILY_DOMAINS"
+
+topPathways[grep("GO:ADAPTIVE_IMMUNE_RESPONSE_BASED_ON_SOMATIC_RECOMBINATION_OF_IMMUNE_RECEPTORS",topPathways)] <- "GO:ADAPTIVE_IMMUNE_RESPONSE_BASED_ON_SOMATIC_RECOMBINATION_OF_IMMUNE_RECEPTORS"
+
+names(msigdbr_list)[grep("GO:ADAPTIVE_IMMUNE_RESPONSE_BASED_ON_SOMATIC_RECOMBINATION_OF_IMMUNE_RECEPTORS",names(msigdbr_list))] <- "GO:ADAPTIVE_IMMUNE_RESPONSE_BASED_ON_SOMATIC_RECOMBINATION_OF_IMMUNE_RECEPTORS"
+ 
+
+fgseaRes$pathway[grep("GO:ADAPTIVE_IMMUNE_RESPONSE_BASED_ON_SOMATIC_RECOMBINATION_OF_IMMUNE_RECEPTORS",fgseaRes$pathway)] <- "GO:ADAPTIVE_IMMUNE_RESPONSE_BASED_ON_SOMATIC_RECOMBINATION_OF_IMMUNE_RECEPTORS"
+
+pdf(paste0("~/Anjali_data/GEOMX_TLS/output_file/DEG_data/DE/pathways/",comparision[x],"_pathways1.pdf"), width = 20, height = 6, bg = "white")
+plotGseaTable(msigdbr_list[topPathways], ranks1, fgseaRes, 
+              gseaParam=0.5)
+
+dev.off()
+
+fwrite(fgseaRes, file=paste0("~/Anjali_data/GEOMX_TLS/output_file/DEG_data/DE/DEG_lists/",comparision[x], "_pathways.csv"), sep="\t", sep2=c("", " ", ""))
+
+saveRDS(msigdbr_list, file=paste0("~/Anjali_data/GEOMX_TLS/output_file/DEG_data/DE/DEG_lists/",comparision[x],"_pathways.rds"))
+
+##### dot plots ########
+
+df <- fgseaRes[fgseaRes$pathway %in% topPathways]
+
+# sort based on NES score
+pdf(paste0("~/Anjali_data/GEOMX_TLS/output_file/DEG_data/DE/pathways/",comparision[x],"_pathways2.pdf"), width =12, height = 5, bg = "white")
+ggplot(df, aes(x = NES, y = fct_reorder(pathway, NES), color = padj, size = size)) + #
+  geom_point(stat = 'identity') + #
+  xlab("NES") + ylab("") + ggtitle(comparision[x]) + 
+  theme_bw() 
+
+```
+

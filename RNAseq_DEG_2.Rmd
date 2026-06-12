@@ -1,0 +1,30 @@
+Jai Babe Di
+Jai Guru Maa Ji
+
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+```{r}
+library(dplyr)
+library(readxl)
+```
+
+
+
+```{r}
+DEGlist_RNA_seq <- read.csv("~/Anjali_data/GEOMX_TLS/output_file/DEG_data/DE/DEG_lists/RNAseq_high_low_DEGs.csv")
+
+marker_list <- read_excel("~/Anjali_data/GEOMX_TLS/input_file/marker_genes.xlsx", sheet = "marker")
+```
+
+```{r}
+
+for (col_name in colnames(marker_list)) {
+  DEGlist_RNA_seq[[col_name]] <- ifelse(DEGlist_RNA_seq$genes %in% marker_list[[col_name]], "Present", "Absent")
+}
+
+write.csv(DEGlist_RNA_seq, file="~/Anjali_data/GEOMX_TLS/output_file/DEG_data/DE/DEG_lists/RNAseq_high_low_DEGs_with_marker_info.csv")
+```
+

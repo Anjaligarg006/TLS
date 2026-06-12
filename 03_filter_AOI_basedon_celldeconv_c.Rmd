@@ -1,0 +1,150 @@
+Jai Babe Di
+Jai Guru Maa Ji
+
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+
+
+```{r Setup}
+#| warning: false
+#| message: false
+
+library(GeomxTools)
+library(dplyr)
+library(limma)
+library(edgeR)
+library(ggplot2)
+library(ggrepel)
+library(stringr)
+library(PCAtools)
+library(readxl)
+library(gridExtra)
+library(grid)
+library(devtools)
+#install_github("NIDAP-Community/DSPWorkflow", ref = "dev")
+library(DSPWorkflow)
+library(VennDiagram)
+library(gt)
+library(SpatialDecon)
+library(reshape2)
+data("safeTME")
+data("safeTME.matches")
+
+
+results.folder <- "/home/garga7/Anjali_data/GEOMX_TLS/output_file/"
+run.folder <- "DEG_data/"
+data.folder <- "/home/garga7/Anjali_data/GEOMX_TLS/input_file/OneDrive_1_1-30-2025/DSP/"
+DSP.analysis.folder <- "/home/garga7/Anjali_data/GEOMX_TLS/Notebooks/"
+  
+# Source the helper functions
+source(paste0(DSP.analysis.folder, "DSP_functions.R"))
+
+DE.results.folder <- results.folder
+DE.results.files <- DE.results.folder
+
+```
+
+
+```{r}
+
+normalized.object <- readRDS(file = paste0(results.folder,
+                                       "q3.normalization.object_secondround.RDS"))
+rownames(pData(normalized.object)) <- pData(normalized.object)[["AOI"]]
+# Add a column to the annotation data for comparisons where there is only 1 grouping needed
+pData(normalized.object)$group_field <- "group"
+
+```
+
+
+
+```{r}
+
+object = normalized.object
+subset.field = "segment"
+subset.field.group = "Macrophages"
+contrast.field = "Comparison"
+contrast.groups = c("Tumor Center", "Tumor Margin")
+
+
+# Set up the object to subset
+df <- pData(object)
+df <- df[df$segment %in% subset.field.group & df$Sub_region %in% contrast.groups,]
+ 
+ AOI_include <- df$AOI
+   
+    subset.object <- object
+    subset.indices <- pData(subset.object)[["AOI"]] %in%  AOI_include
+    subset.object <- subset.object[, subset.indices]
+    
+    # Factor the columns with relevant annotations
+pData(subset.object)[[contrast.field]] <- pData(subset.object)[["Sub_region"]]
+  
+  
+    
+  # Factor the slide column
+  pData(subset.object)[["slide_name"]] <- 
+    factor(pData(subset.object)[["slide_name"]])
+  
+  # Create log2 counts
+  assayDataElement(object = subset.object, elt = "log_q") <-
+   assayDataApply(subset.object, 2, FUN = function(x) log(x, base = 2), elt = "q_norm")
+
+  
+  assayDataElement(object = subset.object, elt = "log_raw") <-
+    assayDataApply(subset.object, 2,  FUN = function(x) log(x, base = 2),elt = "exprs")
+  
+  # Define the name of the contrast
+  contrast.name <- paste0(subset.field.group, 
+                          "_", paste(contrast.groups, collapse = "_"))
+                        
+
+# run spatialdecon with all the bells and whistles:
+restils = runspatialdecon(object = subset.object,
+                          norm_elt = "q_norm",  # normalized data
+                          raw_elt = "exprs",    # expected background counts for every data point in norm
+                          X = safeTME,                            # safeTME matrix, used by default
+                          cellmerges = safeTME.matches,           # safeTME.matches object, used by default
+                          cell_counts = subset.object[["Nuclei"]], # nuclei counts, used to estimate total cells
+                          n_tumor_clusters = 5)   
+ 
+cell_proprotions <- restils@phenoData@data$prop_of_all 
+rownames(cell_proprotions) <- rownames(cell_proprotions)
+
+
+table(subset.object@phenoData@data$Comparison)
+table(subset.object@phenoData@data$Comparison, subset.object@phenoData@data$DOGID)
+```
+
+
+```{r}
+# check the ROIs deleted after filtering
+
+df3 <- cell_proprotions[,c("macrophages")]
+
+
+df3 <- as.data.frame(df3)
+df3$total <- rowSums(df3)
+df3$AOI <-  rownames(df3)
+
+
+df4 <- data.frame("AOI"=subset.object@phenoData@data$AOI, "Type"=subset.object@phenoData@data$Comparison, "DOGID"=subset.object@phenoData@data$DOGID)
+
+m.data <- merge(df3, df4, by.x="AOI", by.y = "AOI")
+
+m.data[m.data$total>0.5,] %>% count(Type)
+m.data[m.data$total>0.5,] %>% count(Type, DOGID)
+
+
+filter_m.data <- m.data[m.data$total>0.5,] 
+
+filter.subset.object <- subset.object[, filter_m.data$AOI]
+    
+saveRDS(filter.subset.object,paste0(results.folder,"Macrophages_tcenter_margin_q3.normalization.object_thirdround.RDS"))
+mdf <- pData(filter.subset.object)
+
+mdf$Comparison%>% table()
+```
+
