@@ -1,0 +1,466 @@
+---
+title: "TLS_analysis"
+output: html_document
+date: "2026-10-21"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(readr)
+library(readxl)
+# read in canine rnaseq tpm data
+
+Canine_RNA_SEQ_TPM_All_data <- read_csv("~/COG/TLS_analysis_package/Canine_RNA_SEQ_TPM_All_data.csv")
+
+#read in clinical data
+cotc_clinical <- read_excel("~/COG/TLS_analysis_package/ccr-24-1854_supplementary_table_s10_suppts10.xlsx")
+```
+
+```{r}
+# Prepare datasets for downstream survival analysis, match by patient id and aggregate duplicate samples by computing mean
+
+# expression is used as raw TPM (no log transform)
+
+## ---- Expression data -------------------------------------------------------
+expr_raw <- as.data.frame(Canine_RNA_SEQ_TPM_All_data)
+
+# Column names look like "<index>_<4-digit patient ID>_<tissue>_rsem.genes.results",
+# e.g. "100_0514_tumor_rsem.genes.results" -> patient 514.
+sample_cols <- setdiff(colnames(expr_raw), "gene_id")
+
+# Keep PRIMARY tumor samples only: drop metastasis samples ("Met_..." / "Me_T_...")
+is_primary   <- grepl("tumor", sample_cols, ignore.case = TRUE) &
+                !grepl("Met|Me_T", sample_cols)
+primary_cols <- sample_cols[is_primary]
+cat("Primary tumor samples kept:", length(primary_cols),
+    "| metastasis/other samples dropped:", sum(!is_primary), "\n")
+
+# Extract patient ID (the 4-digit block) and convert to integer (0514 -> 514)
+sample_pid <- as.integer(sub("^\\d+_(\\d{4})_.*$", "\\1", primary_cols))
+stopifnot(!anyNA(sample_pid))
+
+# No log transform: expression is used on the raw TPM scale
+expr_mat <- as.matrix(expr_raw[, primary_cols])
+
+# Gene IDs carry a numeric suffix (e.g. "CD79B_3"); strip it to get the gene symbol.
+# If a symbol occurs more than once (mostly tRNA copies), average its rows:
+# rowsum() sums rows per symbol, dividing by the row count turns the sum into a mean.
+gene_symbol <- sub("_\\d+$", "", expr_raw$gene_id)
+n_per_gene  <- table(gene_symbol)
+expr_gene   <- rowsum(expr_mat, group = gene_symbol)
+expr_gene   <- expr_gene / as.vector(n_per_gene[rownames(expr_gene)])
+
+# Aggregate duplicate samples from the same patient by taking the mean
+# split() groups the column indices by patient; rowMeans() averages each patient's
+# sample columns (drop = FALSE keeps a single sample as a 1-column matrix).
+# sapply() then binds the per-patient vectors into a genes x patients matrix.
+sample_idx_by_pt <- split(seq_along(sample_pid), sample_pid)
+expr_pt <- sapply(sample_idx_by_pt,
+                      function(idx) rowMeans(expr_gene[, idx, drop = FALSE]))
+stopifnot(is.matrix(expr_pt),
+          nrow(expr_pt) == nrow(expr_gene),
+          ncol(expr_pt) == length(unique(sample_pid)))
+cat("Patients with expression data:", ncol(expr_pt), "\n")
+
+## ---- Clinical data ---------------------------------------------------------
+clin <- as.data.frame(cotc_clinical)   # Suppl. Table S10: one row per dog
+clin <- clin[!is.na(clin$`Patient ID`), ]
+
+# Normalize free-text fields: lower case, strip whitespace incl. stray non-breaking
+# characters (e.g. an "Normal" entry with a hidden trailing character in ALP)
+clean_txt <- function(x) tolower(trimws(gsub("[^[:alnum:] ]", "", x)))
+
+clindat <- data.frame(
+  patient_id   = as.integer(clin$`Patient ID`),
+  DFI_days     = as.numeric(clin$DFS_time),     # disease-free interval (days from surgery)
+  DFI_event    = as.integer(clin$DFS_status),   # 1 = progression (event), 0 = censored
+  OS_days      = as.numeric(clin$OS_time),      # kept for optional OS analysis
+  OS_event     = as.integer(clin$OS_status),    # 1 = death, 0 = censored
+  study        = factor(clean_txt(clin$treatment), levels = c("soc", "rapamycin"),
+                        labels = c("SOC", "Rapa")),
+  age          = as.numeric(clin$age),
+  weight       = as.numeric(clin$weight),
+  # gender is "Spayed Female" / "Intact Male" etc. -> collapse to sex
+  sex          = factor(ifelse(grepl("female", clean_txt(clin$gender)), "Female", "Male"),
+                        levels = c("Female", "Male")),
+  # PH is coded 0/1 (proximal humerus tumor location)
+  prox_humerus = factor(as.integer(clin$PH), levels = c(0, 1), labels = c("NPH", "PH")),
+  ALP          = factor(clean_txt(clin$ALP), levels = c("normal", "elevated")),
+  immune_subtype = factor(clin$primary_immune_subtype),
+  stringsAsFactors = FALSE
+)
+
+# Flag any values that failed to map to an expected level
+stopifnot(!anyNA(clindat$study), !anyNA(clindat$ALP), !anyNA(clindat$prox_humerus))
+
+# Keep only patients with a usable DFI time and event status
+clindat <- clindat[!is.na(clindat$DFI_days) & !is.na(clindat$DFI_event), ]
+
+# Guard against duplicated patient IDs in the clinical sheet
+if (any(duplicated(clindat$patient_id))) {
+  warning("Duplicated Patient IDs in clinical data: ",
+          paste(unique(clindat$patient_id[duplicated(clindat$patient_id)]), collapse = ", "),
+          " -- keeping first occurrence")
+  clindat <- clindat[!duplicated(clindat$patient_id), ]
+}
+rownames(clindat) <- as.character(clindat$patient_id)
+
+## ---- Match expression and clinical by patient ID ---------------------------
+common      <- intersect(colnames(expr_pt), rownames(clindat))
+expr_pt <- expr_pt[, common, drop = FALSE]
+clindat     <- clindat[common, ]
+cat("Patients with both expression and DFI:", length(common),
+    "| DFI events:", sum(clindat$DFI_event), "\n")
+```
+
+```{r}
+# compute TLS signature score
+# the score is defined as mean expression (z-scored TPM) of 
+#predefined geneset
+compute_tls_scores <- function(expr, gset, logscale = T){
+  # expr: genes x samples matrix of TPM, rownames = gene symbols
+  # gset: character vector of signature genes
+  
+  #
+  if(logscale){
+    expr = log2(expr+1)
+  }
+  present <- intersect(gset, rownames(expr))
+  missing <- setdiff(gset, rownames(expr))
+  if (length(missing) > 0) {
+    warning("Signature genes not found in expression matrix (score uses the rest): ",
+            paste(missing, collapse = ", "))
+  }
+  if (length(present) == 0) stop("None of the signature genes are present.")
+  # z-score each signature gene across samples (rows = genes, so scale the transpose),
+  # so every gene contributes on the same scale regardless of its expression level
+  sig  <- expr[present, , drop = FALSE]
+  sd_g <- apply(sig, 1, sd)
+  if (any(sd_g == 0)) {
+    warning("Dropping genes with zero variance (cannot be z-scored): ",
+            paste(present[sd_g == 0], collapse = ", "))
+    sig <- sig[sd_g > 0, , drop = FALSE]
+  }
+  z <- t(scale(t(sig)))   # each gene: (value - gene mean) / gene SD
+  # TLS score = mean z-score of the signature genes per sample
+  colMeans(z)
+}
+
+tls_genes <- c("CD79B", "CD1D", "CCR6", "LAT", "SKAP1", "CETP", "EIF1AY", "RBP5", "PTGDS")
+
+# TLS signature new: Jiang et al., Cellular Oncology 2026
+tls_genes <- c("CXCL13", "IL2RA","STAT5A")
+cat("Signature genes used:", paste(intersect(tls_genes, rownames(expr_pt)), collapse = ", "), "\n")
+
+clindat$TLS_score <- compute_tls_scores(expr_pt, tls_genes)[rownames(clindat)]
+summary(clindat$TLS_score)
+hist(clindat$TLS_score, breaks = 30, main = "TLS score (primary tumors)",
+     xlab = "TLS score (mean z-score of log2(TPM+1))")
+```
+
+```{r}
+# TLS score distribution across primary immune (TME) subtypes
+# pairwise Wilcoxon tests between subtypes, plus an overall Kruskal-Wallis test
+library(ggplot2)
+library(ggpubr)
+
+sub_df <- clindat[!is.na(clindat$immune_subtype), ]
+sub_df$subtype <- factor(sub_df$immune_subtype, levels = c("IE", "IE-ECM", "ID"))
+table(sub_df$subtype)
+
+kruskal.test(TLS_score ~ subtype, data = sub_df)
+
+fig <- ggplot(sub_df, aes(x = subtype, y = TLS_score)) +
+  geom_boxplot() +
+  stat_compare_means(comparisons = list(c("IE", "IE-ECM"), c("IE-ECM", "ID"), c("IE", "ID")),
+                     method = "wilcox.test", label = "p.signif") +
+  labs(x = "subtype", y = "TLS_score") +
+  theme_bw()
+
+ggsave("~/COG/Figure_TLS_subtype.pdf",  fig, width = 5, height = 8)
+```
+
+```{r}
+# conduct survival analysis
+# divide tls scores into low, medium and high groups based on 33 percentiles
+# plot KM plots for DFI using all three groups
+# plot another KM plot for DFI setting low as one group and mid and high as a second group
+# multivariate cox ph analysis looking at estimated hazard ratio of computed TLS scores
+library(ggplot2)
+library(survminer)
+library(survival)
+
+## ---- Tertile groups (33rd / 67th percentiles) ------------------------------
+tert <- quantile(clindat$TLS_score, probs = c(1/3, 2/3), na.rm = TRUE)
+clindat$TLS_group3 <- cut(clindat$TLS_score, breaks = c(-Inf, tert, Inf),
+                          labels = c("Low", "Medium", "High"), include.lowest = TRUE)
+table(clindat$TLS_group3)
+
+## ---- KM: Low vs Medium vs High ---------------------------------------------
+fit3 <- survfit(Surv(DFI_days, DFI_event) ~ TLS_group3, data = clindat)
+print(survdiff(Surv(DFI_days, DFI_event) ~ TLS_group3, data = clindat))  # log-rank test
+p3 <- ggsurvplot(fit3, data = clindat, pval = TRUE, risk.table = TRUE, conf.int = FALSE,
+                 legend.title = "TLS score", legend.labs = levels(clindat$TLS_group3),
+                 xlab = "Time (days)", ylab = "Disease-free probability",
+                 title = "Disease-free interval by TLS score tertile",
+                 ggtheme = theme_survminer())
+print(p3)
+
+## ---- KM: Low vs Medium+High ------------------------------------------------
+clindat$TLS_group2 <- factor(ifelse(clindat$TLS_group3 == "Low", "Low", "Medium/High"),
+                             levels = c("Low", "Medium/High"))
+fit2 <- survfit(Surv(DFI_days, DFI_event) ~ TLS_group2, data = clindat)
+print(survdiff(Surv(DFI_days, DFI_event) ~ TLS_group2, data = clindat))  # log-rank test
+p2 <- ggsurvplot(fit2, data = clindat, pval = TRUE, risk.table = TRUE, conf.int = TRUE,
+                 legend.title = "TLS score", legend.labs = levels(clindat$TLS_group2),
+                 xlab = "Time (days)", ylab = "Disease-free probability",
+                 title = "Disease-free interval: Low vs Medium/High TLS",
+                 ggtheme = theme_survminer())
+print(p2)
+
+# Hazard ratio (95% CI) for Medium/High vs Low (reference = Low);
+# univariate and adjusted for the same covariates as the multivariate model
+cox_g2_uni <- coxph(Surv(DFI_days, DFI_event) ~ TLS_group2, data = clindat)
+summary(cox_g2_uni)
+cox_g2_multi <- coxph(Surv(DFI_days, DFI_event) ~ TLS_group2 + study + age + weight +
+                        sex + prox_humerus + ALP, data = clindat)
+summary(cox_g2_multi)
+
+## ---- KM: median split (Low vs High) ----------------------------------------
+# Scores above the median are "High"; scores at or below the median are "Low"
+tls_median <- median(clindat$TLS_score, na.rm = TRUE)
+clindat$TLS_median <- factor(ifelse(clindat$TLS_score > tls_median, "High", "Low"),
+                             levels = c("Low", "High"))
+table(clindat$TLS_median)
+fit_med <- survfit(Surv(DFI_days, DFI_event) ~ TLS_median, data = clindat)
+print(survdiff(Surv(DFI_days, DFI_event) ~ TLS_median, data = clindat))  # log-rank test
+p_med <- ggsurvplot(fit_med, data = clindat, pval = TRUE, risk.table = TRUE, conf.int = TRUE,
+                    legend.title = "TLS score", legend.labs = levels(clindat$TLS_median),
+                    xlab = "Time (days)", ylab = "Disease-free probability",
+                    title = sprintf("Disease-free interval: TLS median split (median = %.2f)",
+                                    tls_median),
+                    ggtheme = theme_survminer())
+print(p_med)
+
+# Hazard ratio for High vs Low (univariate and adjusted for the same covariates
+# as the multivariate model below)
+cox_med_uni <- coxph(Surv(DFI_days, DFI_event) ~ TLS_median, data = clindat)
+summary(cox_med_uni)
+cox_med_multi <- coxph(Surv(DFI_days, DFI_event) ~ TLS_median + study + age + weight +
+                         sex + prox_humerus + ALP, data = clindat)
+summary(cox_med_multi)
+
+## ---- Cox proportional hazards ----------------------------------------------
+# TLS score is standardized so HR is per 1 SD increase in TLS score
+clindat$TLS_z <- as.numeric(scale(clindat$TLS_score))
+
+# Univariate
+cox_uni <- coxph(Surv(DFI_days, DFI_event) ~ TLS_z, data = clindat)
+summary(cox_uni)
+
+# Multivariate: adjust for treatment arm and known canine OSA prognostic factors
+cox_multi <- coxph(Surv(DFI_days, DFI_event) ~ TLS_z + study + age + weight + sex +
+                     prox_humerus + ALP, data = clindat)
+summary(cox_multi)
+
+# Hazard ratio table for the TLS term
+hr <- summary(cox_multi)$conf.int["TLS_z", c("exp(coef)", "lower .95", "upper .95")]
+p  <- summary(cox_multi)$coefficients["TLS_z", "Pr(>|z|)"]
+cat(sprintf("Adjusted HR per 1 SD TLS score: %.2f (95%% CI %.2f-%.2f), p = %.3g\n",
+            hr[1], hr[2], hr[3], p))
+
+# Check proportional hazards assumption
+print(cox.zph(cox_multi))
+
+# Forest plot
+ggforest(cox_multi, data = clindat)
+
+```
+
+```{r survival_figure, fig.width = 16, fig.height = 12}
+# Publication-ready multipanel survival figure
+#   A: KM by TLS tertile | B: KM Low vs Medium/High | C: KM median split
+#   D: forest plot of the multivariable Cox model (DFI)
+# Panels share one theme, font size and colour-blind-safe (Okabe-Ito) palette.
+library(ggpubr)
+
+base_theme <- theme_classic(base_size = 12) +
+  theme(plot.title = element_text(face = "bold", size = 12, hjust = 0.5),
+        legend.position = "top")
+
+# Build one KM panel (curve + aligned number-at-risk table) from a survfit object
+km_panel <- function(fit, data, labs, pal, title,
+                     ylab = "Disease-free probability", legend_title = "TLS score") {
+  p <- ggsurvplot(fit, data = data,
+                  palette = pal, legend.labs = labs, legend.title = legend_title,
+                  conf.int = FALSE, censor.shape = "|", censor.size = 3, size = 0.8,
+                  pval = TRUE, pval.size = 4, pval.coord = c(20, 0.08),
+                  xlab = "Time (days)", ylab = ylab,
+                  break.time.by = 250, title = title, ggtheme = base_theme,
+                  risk.table = TRUE, risk.table.title = "Number at risk",
+                  risk.table.fontsize = 3.5, risk.table.y.text = FALSE,
+                  tables.theme = theme_cleantable(base_size = 11))
+  ggarrange(p$plot, p$table, ncol = 1, heights = c(3, 1), align = "v")
+}
+
+pal3 <- c("#0072B2", "#999999", "#D55E00")   # Low / Medium / High
+pal2 <- c("#0072B2", "#D55E00")              # Low / High
+
+panel_A <- km_panel(fit3,    clindat, levels(clindat$TLS_group3), pal3, "TLS score tertiles")
+panel_B <- km_panel(fit2,    clindat, levels(clindat$TLS_group2), pal2, "Low vs Medium/High")
+panel_C <- km_panel(fit_med, clindat, levels(clindat$TLS_median), pal2,
+                    sprintf("Median split (median = %.2f)", tls_median))
+
+# Forest plot: refit on complete cases with readable variable names
+# (ggforest can fail when the data contain rows the model dropped for missing values)
+fig_df <- data.frame(
+  DFI_days     = clindat$DFI_days,
+  DFI_event    = clindat$DFI_event,
+  TLS_score_SD = clindat$TLS_z,
+  Treatment    = clindat$study,
+  Age          = clindat$age,
+  Weight       = clindat$weight,
+  Sex          = clindat$sex,
+  Location     = clindat$prox_humerus,
+  ALP          = clindat$ALP
+)
+fig_df <- fig_df[complete.cases(fig_df), ]
+cox_fig <- coxph(Surv(DFI_days, DFI_event) ~ TLS_score_SD + Treatment + Age + Weight +
+                   Sex + Location + ALP, data = fig_df)
+panel_D <- ggforest(cox_fig, data = fig_df, fontsize = 0.9,
+                    main = sprintf("Multivariable Cox model, DFI (n = %d)", nrow(fig_df)))
+
+# Assemble: three KM panels on top, forest plot across the bottom
+fig <- ggarrange(
+  ggarrange(panel_A, panel_B, panel_C, ncol = 3, labels = c("A", "B", "C"),
+            font.label = list(size = 16, face = "bold")),
+  ggarrange(panel_D, labels = "D", font.label = list(size = 16, face = "bold")),
+  nrow = 2, heights = c(1.4, 1)
+)
+print(fig)
+
+# Save: vector PDF for journals, 300-dpi PNG/TIFF for slides or submission systems
+ggsave("~/COG/Figure_TLS_survival.pdf",  fig, width = 16, height = 12)
+ggsave("~/COG/Figure_TLS_survival.png",  fig, width = 16, height = 12, dpi = 300, bg = "white")
+ggsave("~/COG/Figure_TLS_survival.tiff", fig, width = 16, height = 12, dpi = 300,
+       compression = "lzw", bg = "white")
+```
+
+```{r overall_survival}
+# ---- Overall survival (OS) -------------------------------------------------
+# Same analyses as for DFI, using OS_days / OS_event (1 = death, 0 = censored).
+# Groups (tertiles, Low vs Medium/High, median split) are the same TLS groups as above.
+os_df <- clindat[!is.na(clindat$OS_days) & !is.na(clindat$OS_event), ]
+cat("Dogs with OS data:", nrow(os_df), "| deaths:", sum(os_df$OS_event), "\n")
+
+## KM: tertiles
+fit3_os <- survfit(Surv(OS_days, OS_event) ~ TLS_group3, data = os_df)
+print(survdiff(Surv(OS_days, OS_event) ~ TLS_group3, data = os_df))   # log-rank test
+
+## KM: Low vs Medium/High
+fit2_os <- survfit(Surv(OS_days, OS_event) ~ TLS_group2, data = os_df)
+print(survdiff(Surv(OS_days, OS_event) ~ TLS_group2, data = os_df))
+
+## KM: median split
+fit_med_os <- survfit(Surv(OS_days, OS_event) ~ TLS_median, data = os_df)
+print(survdiff(Surv(OS_days, OS_event) ~ TLS_median, data = os_df))
+
+## Cox models (TLS per 1 SD; univariate and adjusted)
+cox_uni_os <- coxph(Surv(OS_days, OS_event) ~ TLS_z, data = os_df)
+summary(cox_uni_os)
+cox_multi_os <- coxph(Surv(OS_days, OS_event) ~ TLS_z + study + age + weight + sex +
+                        prox_humerus + ALP, data = os_df)
+summary(cox_multi_os)
+hr_os <- summary(cox_multi_os)$conf.int["TLS_z", c("exp(coef)", "lower .95", "upper .95")]
+p_os  <- summary(cox_multi_os)$coefficients["TLS_z", "Pr(>|z|)"]
+cat(sprintf("OS: adjusted HR per 1 SD TLS score: %.2f (95%% CI %.2f-%.2f), p = %.3g\n",
+            hr_os[1], hr_os[2], hr_os[3], p_os))
+print(cox.zph(cox_multi_os))   # proportional hazards check
+
+## Cox: Medium/High vs Low
+summary(coxph(Surv(OS_days, OS_event) ~ TLS_group2, data = os_df))
+summary(coxph(Surv(OS_days, OS_event) ~ TLS_group2 + study + age + weight + sex +
+                prox_humerus + ALP, data = os_df))
+
+## Cox: median split High vs Low
+summary(coxph(Surv(OS_days, OS_event) ~ TLS_median, data = os_df))
+summary(coxph(Surv(OS_days, OS_event) ~ TLS_median + study + age + weight + sex +
+                prox_humerus + ALP, data = os_df))
+```
+
+```{r os_figure, fig.width = 16, fig.height = 12}
+# Publication-ready multipanel OS figure (same layout and style as the DFI figure)
+os_A <- km_panel(fit3_os,    os_df, levels(os_df$TLS_group3), pal3, "TLS score tertiles",
+                 ylab = "Overall survival probability")
+os_B <- km_panel(fit2_os,    os_df, levels(os_df$TLS_group2), pal2, "Low vs Medium/High",
+                 ylab = "Overall survival probability")
+os_C <- km_panel(fit_med_os, os_df, levels(os_df$TLS_median), pal2,
+                 sprintf("Median split (median = %.2f)", tls_median),
+                 ylab = "Overall survival probability")
+
+# Forest plot on complete cases with readable variable names
+fig_os_df <- data.frame(
+  OS_days      = os_df$OS_days,
+  OS_event     = os_df$OS_event,
+  TLS_score_SD = os_df$TLS_z,
+  Treatment    = os_df$study,
+  Age          = os_df$age,
+  Weight       = os_df$weight,
+  Sex          = os_df$sex,
+  Location     = os_df$prox_humerus,
+  ALP          = os_df$ALP
+)
+fig_os_df <- fig_os_df[complete.cases(fig_os_df), ]
+cox_fig_os <- coxph(Surv(OS_days, OS_event) ~ TLS_score_SD + Treatment + Age + Weight +
+                      Sex + Location + ALP, data = fig_os_df)
+os_D <- ggforest(cox_fig_os, data = fig_os_df, fontsize = 0.9,
+                 main = sprintf("Multivariable Cox model, OS (n = %d)", nrow(fig_os_df)))
+
+fig_os <- ggarrange(
+  ggarrange(os_A, os_B, os_C, ncol = 3, labels = c("A", "B", "C"),
+            font.label = list(size = 16, face = "bold")),
+  ggarrange(os_D, labels = "D", font.label = list(size = 16, face = "bold")),
+  nrow = 2, heights = c(1.4, 1)
+)
+print(fig_os)
+
+ggsave("~/COG/Figure_TLS_overall_survival.pdf",  fig_os, width = 16, height = 12)
+ggsave("~/COG/Figure_TLS_overall_survival.png",  fig_os, width = 16, height = 12, dpi = 300,
+       bg = "white")
+ggsave("~/COG/Figure_TLS_overall_survival.tiff", fig_os, width = 16, height = 12, dpi = 300,
+       compression = "lzw", bg = "white")
+```
+
+```{r subtype_km_figure, fig.width = 12, fig.height = 7}
+# Kaplan-Meier curves by primary immune (TME) subtype: IE, IE-ECM, ID
+#   A: disease-free interval | B: overall survival
+# Uses km_panel() and the theme defined in the survival_figure chunk.
+km_sub_df <- clindat[!is.na(clindat$immune_subtype), ]
+km_sub_df$subtype <- factor(km_sub_df$immune_subtype, levels = c("IE", "IE-ECM", "ID"))
+table(km_sub_df$subtype)
+
+fit_sub_dfi <- survfit(Surv(DFI_days, DFI_event) ~ subtype, data = km_sub_df)
+fit_sub_os  <- survfit(Surv(OS_days, OS_event) ~ subtype, data = km_sub_df)
+print(survdiff(Surv(DFI_days, DFI_event) ~ subtype, data = km_sub_df))   # log-rank, DFI
+print(survdiff(Surv(OS_days, OS_event) ~ subtype, data = km_sub_df))     # log-rank, OS
+
+pal_sub <- c("#009E73", "#E69F00", "#CC79A7")   # IE / IE-ECM / ID (Okabe-Ito)
+
+sub_A <- km_panel(fit_sub_dfi, km_sub_df, levels(km_sub_df$subtype), pal_sub,
+                  "Disease-free interval", legend_title = "TME subtype")
+sub_B <- km_panel(fit_sub_os, km_sub_df, levels(km_sub_df$subtype), pal_sub,
+                  "Overall survival", ylab = "Overall survival probability",
+                  legend_title = "TME subtype")
+
+fig_sub <- ggarrange(sub_A, sub_B, ncol = 2, labels = c("A", "B"),
+                     font.label = list(size = 16, face = "bold"))
+print(fig_sub)
+
+ggsave("~/COG/Figure_subtype_KM.pdf",  fig_sub, width = 12, height = 7)
+ggsave("~/COG/Figure_subtype_KM.png",  fig_sub, width = 12, height = 7, dpi = 300, bg = "white")
+ggsave("~/COG/Figure_subtype_KM.tiff", fig_sub, width = 12, height = 7, dpi = 300,
+       compression = "lzw", bg = "white")
+```
